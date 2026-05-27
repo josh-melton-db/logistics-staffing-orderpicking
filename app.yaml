@@ -1,0 +1,23 @@
+command:
+  - sh
+  - -c
+  - uvicorn backend.main:app --host 0.0.0.0 --port "${DATABRICKS_APP_PORT:-8000}"
+env:
+  - name: DEMO_CATALOG
+    value: "${DEMO_CATALOG:-main}"
+  - name: DEMO_SCHEMA
+    value: "${DEMO_SCHEMA:-logistics_staffing_orderpicking}"
+  - name: DATABRICKS_SQL_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: LAKEBASE_PROJECT_ID
+    value: "${LAKEBASE_PROJECT_ID:-logistics-picking-demo-db-dev}"
+  - name: LAKEBASE_PRODUCTION_BRANCH
+    value: "production"
+  - name: LIVE_BRANCH_TTL_SECONDS
+    value: "43200"
+  - name: LIVE_BRANCH_SOFT_CAP
+    value: "6"
+  - name: BROWSER_ACTIVITY_TIMEOUT_SECONDS
+    value: "45"
+  - name: ROUTE_OPTIMIZER_ENDPOINT
+    value: "${ROUTE_OPTIMIZER_ENDPOINT:-logistics-route-optimizer-dev}"

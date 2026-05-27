@@ -1,0 +1,206 @@
+bundle:
+  name: logistics-staffing-orderpicking
+
+sync:
+  include:
+    - dist/**
+  exclude:
+    - notebooks/*.py
+    - notebooks/__pycache__/**
+    - node_modules/**
+    - src/**
+    - tests/**
+    - scripts/**
+    - package.json
+    - package-lock.json
+    - vite.config.ts
+    - eslint.config.js
+    - tsconfig*.json
+    - tsconfig*.tsbuildinfo
+    - postcss.config.js
+    - tailwind.config.js
+    - playwright.config.ts
+
+variables:
+  catalog:
+    description: Unity Catalog catalog for demo tables.
+  schema:
+    description: Unity Catalog schema for demo tables.
+    default: logistics_staffing_orderpicking
+  lakebase_project_id:
+    description: Lakebase Postgres project ID.
+    default: logistics-picking-demo-db-dev
+  warehouse_name:
+    description: Serverless SQL warehouse name.
+    default: logistics-picking-demo-wh-dev
+  app_name:
+    description: Databricks App name.
+    default: logistics-picking-demo-dev
+  setup_job_name:
+    description: Setup job name.
+    default: logistics-picking-demo-setup-dev
+  route_optimizer_model_job_name:
+    description: Route optimizer model registration job name.
+    default: logistics-route-optimizer-model-dev
+  route_optimizer_endpoint_name:
+    description: Model Serving endpoint for online route optimization.
+    default: logistics-route-optimizer-dev
+  route_optimizer_model_version:
+    description: Unity Catalog model version served by the route optimizer endpoint.
+    default: "1"
+  app_service_principal_client_id:
+    description: Service principal client ID for the Databricks App. Discover after app creation with scripts/bootstrap_databricks_app.py and pass when running the setup job.
+    default: ""
+
+resources:
+  sql_warehouses:
+    logistics_demo_warehouse:
+      name: ${var.warehouse_name}
+      cluster_size: 2X-Small
+      warehouse_type: PRO
+      enable_serverless_compute: true
+      channel:
+        name: CHANNEL_NAME_CURRENT
+      min_num_clusters: 1
+      max_num_clusters: 1
+      auto_stop_mins: 10
+
+  apps:
+    logistics_picking_demo:
+      name: ${var.app_name}
+      source_code_path: .
+      resources:
+        - name: sql-warehouse
+          sql_warehouse:
+            id: ${resources.sql_warehouses.logistics_demo_warehouse.id}
+            permission: CAN_USE
+        - name: lakebase-postgres
+          postgres:
+            branch: projects/${var.lakebase_project_id}/branches/production
+            database: projects/${var.lakebase_project_id}/branches/production/databases/databricks-postgres
+            permission: CAN_CONNECT_AND_CREATE
+      config:
+        command:
+          - sh
+          - -c
+          - uvicorn backend.main:app --host 0.0.0.0 --port "${DATABRICKS_APP_PORT:-8000}"
+        env:
+          - name: DEMO_CATALOG
+            value: ${var.catalog}
+          - name: DEMO_SCHEMA
+            value: ${var.schema}
+          - name: DATABRICKS_SQL_WAREHOUSE_ID
+            value_from: sql-warehouse
+          - name: LAKEBASE_PROJECT_ID
+            value: ${var.lakebase_project_id}
+          - name: LAKEBASE_PRODUCTION_BRANCH
+            value: production
+          - name: LIVE_BRANCH_TTL_SECONDS
+            value: "43200"
+          - name: LIVE_BRANCH_SOFT_CAP
+            value: "6"
+          - name: BROWSER_ACTIVITY_TIMEOUT_SECONDS
+            value: "45"
+          - name: ROUTE_OPTIMIZER_ENDPOINT
+            value: ${var.route_optimizer_endpoint_name}
+
+  jobs:
+    logistics_demo_setup:
+      name: ${var.setup_job_name}
+      tasks:
+        - task_key: setup_synthetic_data
+          notebook_task:
+            notebook_path: ./notebooks/00_setup_synthetic_data.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless
+        - task_key: forecast_outbound_demand
+          depends_on:
+            - task_key: setup_synthetic_data
+          notebook_task:
+            notebook_path: ./notebooks/01_forecast_outbound_demand.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless
+        - task_key: derive_shift_requirements
+          depends_on:
+            - task_key: forecast_outbound_demand
+          notebook_task:
+            notebook_path: ./notebooks/02_derive_shift_requirements.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless
+        - task_key: solve_staffing_plan
+          depends_on:
+            - task_key: derive_shift_requirements
+          notebook_task:
+            notebook_path: ./notebooks/03_solve_staffing_plan.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless
+        - task_key: optimize_pick_routes
+          depends_on:
+            - task_key: solve_staffing_plan
+          notebook_task:
+            notebook_path: ./notebooks/04_optimize_pick_routes.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless
+        - task_key: seed_lakebase
+          depends_on:
+            - task_key: optimize_pick_routes
+          notebook_task:
+            notebook_path: ./notebooks/05_seed_lakebase_production.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              lakebase_project_id: ${var.lakebase_project_id}
+              app_name: ${var.app_name}
+              app_database_role: ${var.app_service_principal_client_id}
+          environment_key: serverless
+      environments:
+        - environment_key: serverless
+          spec:
+            client: "4"
+            dependencies:
+              - databricks-sdk~=0.102.0
+              - faker~=33.1
+              - holidays~=0.63
+              - ortools==9.8.3296
+              - pulp~=2.9
+              - psycopg[binary]~=3.2
+              - mlflow~=2.19
+              - statsforecast==2.0.0
+
+    logistics_route_optimizer_model:
+      name: ${var.route_optimizer_model_job_name}
+      tasks:
+        - task_key: log_route_optimizer_model
+          notebook_task:
+            notebook_path: ./notebooks/06_log_route_optimizer_model.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+          environment_key: serverless
+      environments:
+        - environment_key: serverless
+          spec:
+            client: "4"
+            dependencies:
+              - mlflow~=2.19
+              - ortools==9.8.3296
+
+targets:
+  dev:
+    default: true
+    mode: development
+    variables:
+      catalog: demos
+      schema: logistics_staffing_orderpicking
+  prod:
+    mode: production

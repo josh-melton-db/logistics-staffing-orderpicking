@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.DS_Store
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.env
+.env.local
+*.pyc
+.databricks/
+coverage/
+playwright-report/
+test-results/
+tsconfig*.tsbuildinfo
+docs/*.html
