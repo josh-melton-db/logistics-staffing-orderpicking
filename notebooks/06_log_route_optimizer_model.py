@@ -12,6 +12,7 @@
 # COMMAND ----------
 
 import json
+import time
 
 import mlflow
 import pandas as pd
@@ -121,19 +122,35 @@ class RouteOptimizerModel(PythonModel):
         out = []
         for record in records:
             raw_points = json.loads(record["points_json"]) if record.get("points_json") else record["points"]
-            raw_zone_ids = json.loads(record["zone_ids_json"]) if record.get("zone_ids_json") else record["zone_ids"]
+            if record.get("remaining_zone_ids"):
+                raw_zone_ids = record["remaining_zone_ids"]
+            elif record.get("zone_ids_json"):
+                raw_zone_ids = json.loads(record["zone_ids_json"])
+            else:
+                raw_zone_ids = record.get("zone_ids", [])
+            new_zone_ids = record.get("new_zone_ids") or []
+            if isinstance(new_zone_ids, str):
+                new_zone_ids = json.loads(new_zone_ids)
+            completed_zone_ids = record.get("completed_zone_ids") or record.get("locked_prefix_zone_ids") or []
+            if isinstance(completed_zone_ids, str):
+                completed_zone_ids = json.loads(completed_zone_ids)
             points = {int(point["zone_id"]): point for point in raw_points}
+            visit_zone_ids = list(dict.fromkeys([*[int(zone_id) for zone_id in raw_zone_ids], *[int(zone_id) for zone_id in new_zone_ids]]))
             route_points = optimize_open_route(
                 points,
-                [int(zone_id) for zone_id in raw_zone_ids],
+                visit_zone_ids,
                 int(record.get("start_zone", 0)),
                 int(record.get("end_zone", max(points))),
             )
             out.append(
                 {
+                    "scenario_id": record.get("scenario_id") or record.get("route_id"),
                     "route_id": record.get("route_id"),
                     "order_id": record.get("order_id"),
+                    "picker_id": record.get("picker_id"),
                     "optimized_seconds": route_seconds(route_points),
+                    "completed_zone_ids": completed_zone_ids,
+                    "reason": record.get("reason") or "reroute",
                     "points_json": json.dumps(route_points),
                 }
             )
@@ -161,7 +178,8 @@ def widget(name: str, default: str) -> str:
 
 CATALOG = widget("catalog", "main")
 SCHEMA = widget("schema", "logistics_staffing_orderpicking")
-MODEL_NAME = f"{CATALOG}.{SCHEMA}.route_optimizer"
+REGISTERED_MODEL_BASENAME = widget("registered_model_basename", "route_optimizer")
+MODEL_NAME = f"{CATALOG}.{SCHEMA}.{REGISTERED_MODEL_BASENAME}"
 
 mlflow.set_registry_uri("databricks-uc")
 mlflow.set_experiment(f"/Users/{spark.sql('SELECT current_user()').collect()[0][0]}/route-optimizer")
@@ -177,17 +195,43 @@ with mlflow.start_run(run_name="route-optimizer-ortools") as run:
     sample_input = pd.DataFrame(
         [
             {
+                "scenario_id": "sample-reroute",
                 "route_id": "sample-route",
                 "order_id": "sample-order",
+                "picker_id": "P-101",
                 "points_json": json.dumps(sample_points),
-                "zone_ids_json": json.dumps([2, 11, 25]),
+                "zone_ids_json": json.dumps([11, 25]),
+                "remaining_zone_ids": [11, 25],
+                "new_zone_ids": [2],
+                "completed_zone_ids": [0],
                 "start_zone": 0,
                 "end_zone": 36,
+                "reason": "rush_order",
             }
         ]
     )
+    started = time.perf_counter()
     sample_output = RouteOptimizerModel().predict(None, sample_input)
+    solve_time_ms = (time.perf_counter() - started) * 1000
     signature = infer_signature(sample_input, sample_output)
+    mlflow.log_params(
+        {
+            "solver": "ortools_open_tsp",
+            "scenario_id": "sample-reroute",
+            "candidate_count": len(sample_points),
+            "remaining_stop_count": 2,
+            "new_stop_count": 1,
+        }
+    )
+    mlflow.log_metrics(
+        {
+            "sample_solve_time_ms": solve_time_ms,
+            "sample_optimized_seconds": float(sample_output.iloc[0]["optimized_seconds"]),
+        }
+    )
+    mlflow.log_dict(sample_input.iloc[0].to_dict(), "inputs/sample_reroute_request.json")
+    mlflow.log_dict(sample_output.iloc[0].to_dict(), "results/sample_reroute_result.json")
+    mlflow.log_table(sample_output, "results/sample_reroute_result_table.json")
     mlflow.pyfunc.log_model(
         artifact_path="model",
         python_model=RouteOptimizerModel(),
@@ -196,7 +240,7 @@ with mlflow.start_run(run_name="route-optimizer-ortools") as run:
         pip_requirements=["mlflow==2.22.5", "pandas==2.2.3", "cloudpickle==3.0.0"],
     )
     model_uri = f"runs:/{run.info.run_id}/model"
-    registered = mlflow.register_model(model_uri, MODEL_NAME)
+    registered = mlflow.register_model(model_uri, MODEL_NAME, await_registration_for=300)
 
 print({"model_name": MODEL_NAME, "version": registered.version})
 

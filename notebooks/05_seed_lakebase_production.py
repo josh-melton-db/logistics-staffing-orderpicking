@@ -304,6 +304,52 @@ with psycopg.connect(conn_info) as conn:
             )
             """
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app.reroute_events (
+              event_id text PRIMARY KEY,
+              session_id text,
+              route_id text,
+              order_id text,
+              picker_id text,
+              reason text,
+              solver_name text,
+              model_version text,
+              status text,
+              solve_ms integer,
+              before_seconds integer,
+              after_seconds integer,
+              candidate_count integer,
+              request_summary jsonb,
+              response_summary jsonb,
+              created_at timestamptz DEFAULT now()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app.reroute_candidates (
+              event_id text,
+              session_id text,
+              zone_id integer,
+              label text,
+              x double precision,
+              y double precision,
+              reason text,
+              created_at timestamptz DEFAULT now(),
+              PRIMARY KEY(event_id, zone_id)
+            )
+            """
+        )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_routes_wave ON app.plan_routes (wave_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_routes_dc_wave ON app.plan_routes (dc_id, wave_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_route_stops_route_strategy ON app.plan_route_stops (route_id, strategy)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_route_stops_zone ON app.plan_route_stops (zone_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_live_pick_queue_session ON app.live_pick_queue (session_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_live_pick_queue_session_status ON app.live_pick_queue (session_id, status)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_live_picker_state_session_status ON app.live_picker_state (session_id, status)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_live_assignment_events_session_ts ON app.live_assignment_events (session_id, created_at DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_reroute_events_session_created ON app.reroute_events (session_id, created_at DESC)")
 
         # Refresh baseline dimensions and planned route tables. The production
         # branch stores the immutable plan; live branches inherit these rows and

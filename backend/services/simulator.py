@@ -15,8 +15,10 @@ from databricks.sdk import WorkspaceClient
 from backend.config import Settings
 from backend.demo_data import wave_routes
 from backend.errors import databricks_resource_error
+from backend.services.route_context_builder import RouteContext, RouteContextBuilder
 from backend.services.route_optimizer import optimize_open_route, route_seconds
 from backend.services.lakebase import LakebasePoolManager
+from backend.services.reroute_contracts import RerouteRequest
 from backend.services.sql import DatabricksSqlService
 
 PICKER_COLORS = [
@@ -83,6 +85,7 @@ class SimulatorRegistry:
         self.client: WorkspaceClient | None = None
         self.sessions: dict[str, LiveSessionState] = {}
         self._picker_cache: dict[str, list[dict[str, Any]]] = {}
+        self.route_context_builder = RouteContextBuilder(pools)
 
     def start(self, *, session_id: str, branch_id: str, wave_id: str, dc_id: str) -> LiveSessionState:
         existing = self.sessions.get(session_id)
@@ -211,6 +214,73 @@ class SimulatorRegistry:
             )
         except Exception:
             # The simulator must never fail the demo because the optional event log is unavailable.
+            return
+
+    async def _try_persist_reroute_event(
+        self,
+        state: LiveSessionState,
+        *,
+        route_context: RouteContext,
+        optimized_seconds: int,
+        response_points: list[dict[str, Any]],
+        status: str = "succeeded",
+        error_message: str | None = None,
+    ) -> None:
+        if not self.pools:
+            return
+        request = route_context.request
+        try:
+            event_id = str(uuid4())
+            await self.pools.execute(
+                state.branch_id,
+                """
+                INSERT INTO app.reroute_events(
+                  event_id, session_id, route_id, order_id, picker_id, reason,
+                  solver_name, model_version, status, solve_ms, before_seconds,
+                  after_seconds, candidate_count, request_summary, response_summary,
+                  created_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb, now())
+                """,
+                event_id,
+                state.session_id,
+                request.route_id,
+                request.order_id,
+                request.picker_id,
+                request.reason,
+                "ortools",
+                self.settings.route_optimizer_endpoint if self.settings else None,
+                status,
+                0,
+                route_context.before_seconds,
+                optimized_seconds,
+                route_context.candidate_count,
+                json.dumps(route_context.request_summary),
+                json.dumps(
+                    {
+                        "error": error_message,
+                        "optimized_seconds": optimized_seconds,
+                        "zone_ids": [int(point["zone_id"]) for point in response_points],
+                    }
+                ),
+            )
+            for point in request.points:
+                await self.pools.execute(
+                    state.branch_id,
+                    """
+                    INSERT INTO app.reroute_candidates(event_id, session_id, zone_id, label, x, y, reason, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+                    ON CONFLICT (event_id, zone_id) DO NOTHING
+                    """,
+                    event_id,
+                    state.session_id,
+                    point.zone_id,
+                    point.label,
+                    point.x,
+                    point.y,
+                    request.reason,
+                )
+        except Exception:
             return
 
     async def _try_persist_state(self, state: LiveSessionState, payload: dict[str, Any]) -> None:
@@ -673,6 +743,27 @@ class SimulatorRegistry:
                 raise databricks_resource_error("model_serving", "query route optimizer endpoint", exc) from exc
             return optimize_open_route(points_by_zone, zone_ids)
 
+    async def _optimize_reroute(self, request: RerouteRequest) -> list[dict[str, Any]]:
+        endpoint = self.settings.route_optimizer_endpoint if self.settings else None
+        if not endpoint or (self.settings and self.settings.demo_mode):
+            return optimize_open_route(
+                request.points_by_zone,
+                request.visit_zone_ids,
+                start_zone=request.start_zone,
+                end_zone=request.end_zone,
+            )
+        try:
+            return await asyncio.to_thread(self._query_reroute_endpoint, endpoint, request)
+        except Exception as exc:
+            if self.settings and not self.settings.allow_demo_fallback:
+                raise databricks_resource_error("model_serving", "query reroute optimizer endpoint", exc) from exc
+            return optimize_open_route(
+                request.points_by_zone,
+                request.visit_zone_ids,
+                start_zone=request.start_zone,
+                end_zone=request.end_zone,
+            )
+
     def _query_optimizer_endpoint(self, endpoint: str, points_by_zone: dict[int, dict[str, Any]], zone_ids: list[int]) -> list[dict[str, Any]]:
         if self.client is None:
             self.client = WorkspaceClient()
@@ -691,6 +782,19 @@ class SimulatorRegistry:
         )
         prediction = (response.get("predictions") or [])[0]
         return json.loads(prediction["points_json"])
+
+    def _query_reroute_endpoint(self, endpoint: str, request: RerouteRequest) -> list[dict[str, Any]]:
+        if self.client is None:
+            self.client = WorkspaceClient()
+        response = self.client.api_client.do(
+            "POST",
+            f"/serving-endpoints/{endpoint}/invocations",
+            body={"dataframe_records": [request.to_record(json_fields=True)]},
+        )
+        prediction = (response.get("predictions") or [])[0]
+        if prediction.get("points_json"):
+            return json.loads(prediction["points_json"])
+        return prediction["points"]
 
     def _worker_for_progress(
         self,
@@ -868,18 +972,54 @@ class SimulatorRegistry:
                 candidate_zones = sorted(zone for zone in points_by_zone if zone not in {0, max(points_by_zone)})
                 offset = (tick + state.rush_count * 3) % max(len(candidate_zones), 1)
                 zone_ids = [candidate_zones[(offset + step * 5) % len(candidate_zones)] for step in range(6)]
-                points = await self._optimize_route(points_by_zone, zone_ids)
-                baseline_seconds = self._baseline_seconds(points_by_zone, zone_ids)
+                active_item = next(
+                    (
+                        item
+                        for item in queue_items
+                        if item["assigned_picker"] == picker["picker_id"]
+                        and item["order_id"] not in completed_order_ids
+                    ),
+                    None,
+                )
+                active_route = next(
+                    (route for route in planned_routes if active_item and route["route_id"] == active_item["route_id"]),
+                    None,
+                )
+                rush_order_id = f"RUSH-{datetime.now(timezone.utc).strftime('%H%M%S')}-{state.rush_count:02d}"
+                route_id = f"rush-route-{state.rush_count:03d}"
+                route_context = await self.route_context_builder.build(
+                    branch_id=state.branch_id,
+                    session_id=state.session_id,
+                    scenario_id=route_id,
+                    route_id=route_id,
+                    order_id=rush_order_id,
+                    picker_id=picker["picker_id"],
+                    points_by_zone=points_by_zone,
+                    new_zone_ids=zone_ids,
+                    active_item=active_item,
+                    active_route=active_route,
+                    reason="rush_order",
+                )
+                points = await self._optimize_reroute(route_context.request)
+                baseline_seconds = route_context.baseline_seconds or self._baseline_seconds(points_by_zone, zone_ids)
+                optimized_seconds = route_seconds(points)
+                await self._try_persist_reroute_event(
+                    state,
+                    route_context=route_context,
+                    optimized_seconds=optimized_seconds,
+                    response_points=points,
+                )
                 route = {
-                    "route_id": f"rush-route-{state.rush_count:03d}",
-                    "order_id": f"RUSH-{datetime.now(timezone.utc).strftime('%H%M%S')}-{state.rush_count:02d}",
+                    "route_id": route_id,
+                    "order_id": rush_order_id,
                     "picker_id": picker["picker_id"],
                     "picker_name": picker["name"],
                     "color": picker["color"],
                     "pick_lines": random.randint(7, 12),
                     "baseline_seconds": baseline_seconds,
-                    "optimized_seconds": route_seconds(points),
+                    "optimized_seconds": optimized_seconds,
                     "points": points,
+                    "reroute_context": route_context.request_summary,
                 }
                 planned_routes.append(route)
                 queue_items.insert(

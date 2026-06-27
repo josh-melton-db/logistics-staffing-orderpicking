@@ -296,6 +296,48 @@ class SessionService:
             "ALTER TABLE app.live_picker_state ADD COLUMN IF NOT EXISTS picker_name text",
             "ALTER TABLE app.live_picker_state ADD COLUMN IF NOT EXISTS picker_color text",
             "ALTER TABLE app.live_picker_state ADD COLUMN IF NOT EXISTS current_order_id text",
+            """
+            CREATE TABLE IF NOT EXISTS app.reroute_events (
+              event_id text PRIMARY KEY,
+              session_id text,
+              route_id text,
+              order_id text,
+              picker_id text,
+              reason text,
+              solver_name text,
+              model_version text,
+              status text,
+              solve_ms integer,
+              before_seconds integer,
+              after_seconds integer,
+              candidate_count integer,
+              request_summary jsonb,
+              response_summary jsonb,
+              created_at timestamptz DEFAULT now()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS app.reroute_candidates (
+              event_id text,
+              session_id text,
+              zone_id integer,
+              label text,
+              x double precision,
+              y double precision,
+              reason text,
+              created_at timestamptz DEFAULT now(),
+              PRIMARY KEY(event_id, zone_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_plan_routes_wave ON app.plan_routes (wave_id)",
+            "CREATE INDEX IF NOT EXISTS idx_plan_routes_dc_wave ON app.plan_routes (dc_id, wave_id)",
+            "CREATE INDEX IF NOT EXISTS idx_plan_route_stops_route_strategy ON app.plan_route_stops (route_id, strategy)",
+            "CREATE INDEX IF NOT EXISTS idx_plan_route_stops_zone ON app.plan_route_stops (zone_id)",
+            "CREATE INDEX IF NOT EXISTS idx_live_pick_queue_session ON app.live_pick_queue (session_id)",
+            "CREATE INDEX IF NOT EXISTS idx_live_pick_queue_session_status ON app.live_pick_queue (session_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_live_picker_state_session_status ON app.live_picker_state (session_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_live_assignment_events_session_ts ON app.live_assignment_events (session_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_reroute_events_session_created ON app.reroute_events (session_id, created_at DESC)",
         ]
         for statement in statements:
             try:
